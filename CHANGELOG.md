@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **A slow-to-start session is no longer stopped while its startup is still on time.** The message
+  router counted a new session's 30-second readiness deadline from the moment it launched it, but the
+  startup hooks only start counting once the assistant itself is up, which can take several seconds
+  more on a busy host. The startup hook now records when its own window started and how long it is,
+  and the router never stops the session before that window has ended. A session whose startup never
+  begins is still stopped after 30 seconds.
 - **A slow session start no longer loses its ready signal.** With many startup context sections,
   the hook that publishes readiness could be stopped by its fixed 17-second limit after it had
   queued the startup prompt but before it wrote the ready file. The supervisor then timed out and
