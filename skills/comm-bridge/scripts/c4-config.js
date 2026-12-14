@@ -24,6 +24,18 @@ function positiveInteger(value, fallback) {
   const number = Number(value);
   return Number.isSafeInteger(number) && number > 0 ? number : fallback;
 }
+// Fresh-session launches run the whole SessionStart chain; overlapping chains
+// slow each other past READY_TIMEOUT_MS. Excess launches wait in FIFO order and
+// their READY deadline starts only when their own launch starts.
+export const LAUNCH_CONCURRENCY = positiveInteger(process.env.C4_LAUNCH_CONCURRENCY, 3);
+// Symmetric jitter on the activation retry backoff, as a percentage (0-90).
+// Groups that failed together must not retry in lockstep.
+export const LAUNCH_RETRY_JITTER = (value => {
+  const number = value === undefined || value === '' ? 25 : Number(value);
+  return Number.isSafeInteger(number) && number >= 0 && number <= 90 ? number / 100 : 0.25;
+})(process.env.C4_LAUNCH_RETRY_JITTER_PERCENT);
+// Owner alert once per streak of consecutive READY timeouts for one group.
+export const LAUNCH_FAILURE_ALERT_THRESHOLD = positiveInteger(process.env.C4_LAUNCH_FAILURE_ALERT_THRESHOLD, 3);
 export const PENDING_MAX_AGE_SECONDS = positiveInteger(process.env.C4_PENDING_MAX_AGE_SECONDS, 1800);
 export const PERIODIC_ENTER_ENABLED = (process.env.C4_PERIODIC_ENTER_ENABLED ?? '1') === '1';
 export const PERIODIC_ENTER_INTERVAL_MS = Math.max(1000, positiveInteger(process.env.C4_PERIODIC_ENTER_INTERVAL_MS, 5000));

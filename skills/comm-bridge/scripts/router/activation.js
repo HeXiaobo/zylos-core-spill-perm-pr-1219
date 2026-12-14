@@ -30,6 +30,11 @@ export function createActivationManager(context) {
   const { deps, options, state, diagnostic, now } = context;
   const requests = new Map();
   const uncertain = new Map();
+  // Consecutive READY timeouts per group; only an observed READY resets a streak.
+  const readyTimeouts = new Map();
+  const gate = context.launchGate;
+  // A held ticket stays with its activation; an unattached one is returned.
+  const settleTicket = ticket => { if (ticket?.activation) gate.pump(); else gate.release(ticket); };
   const uuid = deps.randomUUID ?? randomUUID;
   const requestId = () => `sa-${now()}-${randomBytes(6).toString('hex')}`;
   function hasRuntime(runtime) {
@@ -78,9 +83,12 @@ export function createActivationManager(context) {
     const resident = group === 'origin';
     if (state.activations.has(group)) return;
     let requestRuntime;
-    let token, slot, runId;
+    let token, slot, runId, ticket;
     try {
       if (resident) {
+        // Wait for a launch position before any start registration or claim.
+        ticket = await gate.acquire(group);
+        if (!ticket.granted) return;
         if (deps.db.getDrainFence('*') !== null || deps.db.getDrainFence(group) !== null) {
           if (!state.resident.fenced) diagnostic('start_skipped_fenced', { session_group: group });
           state.resident.fenced = true;
@@ -125,6 +133,11 @@ export function createActivationManager(context) {
         // A configured start can commit after the first read but before slot acquisition.
         // After taking the slot, that path can no longer replace these overrides.
         if (!sameLaunchConfig(launchConfig, deps.db.resolveSessionLaunchConfig({ sessionGroup: group, sessionMode: state.mode }))) return;
+        // The pool slot stays reserved while queued; no message is claimed yet
+        // and the READY deadline has not started.
+        ticket = await gate.acquire(group);
+        if (!ticket.granted) return;
+        if (ticket.waited && (deps.db.getDrainFence(group) !== null || deps.db.getDrainFence('*') !== null)) return;
         if (!health.missing && !health.unreadable && restricted.has(health.health) && !hasRuntime(launchConfig.runtime)) {
           requestRuntime = launchConfig.runtime;
           if (requests.has(requestRuntime) || uncertain.get(requestRuntime) === state.round) return;
@@ -164,6 +177,7 @@ export function createActivationManager(context) {
       const activation = { group, runId, launchConfig, startedAt: now(), monotonicStartedAt: performance.now(), message: candidate ?? null,
         resident, slotPrior: slot?.prior, slotTaken: slot?.taken === true, launchStarted: false, launchSettled: false, launchError: null };
       state.activations.set(group, activation);
+      gate.attach(ticket, activation);
       slot = null; // The activation now owns release/convergence.
       if (!resident) context.releaseOpportunity(group);
       if (resident) { state.resident.failures++; state.resident.absentSince = null; state.resident.readySince = null; }
@@ -186,6 +200,7 @@ export function createActivationManager(context) {
         if (candidate) deps.db.requeueConversation(candidate.id);
         releaseSlot(activation);
         state.activations.delete(group);
+        gate.pump();
         diagnostic('launch_name_conflict', { session_group: group, runId, conversation_id: candidate?.id ?? null });
         return;
       }
@@ -200,12 +215,13 @@ export function createActivationManager(context) {
       if (slot?.taken && !state.activations.has(group)) {
         deps.db.releaseSlot(group, { runId, prior: slot.prior }); context.refreshSlots();
       }
+      settleTicket(ticket);
     }
   }
 
   async function beginContinuation(group) {
     if (state.activations.has(group) || group === 'origin') return;
-    let requestRuntime, token, activation, slot, runId;
+    let requestRuntime, token, activation, slot, runId, ticket;
     let opportunity = false;
     try {
       if (deps.db.getDrainFence(group) !== null || deps.db.getDrainFence('*') !== null) { context.deferOpportunity(group); return; }
@@ -232,9 +248,13 @@ export function createActivationManager(context) {
       // A configured start can commit after the first read but before slot acquisition.
       // After taking the slot, that path can no longer replace these overrides.
       if (!sameLaunchConfig(launchConfig, deps.db.resolveSessionLaunchConfig({ sessionGroup: group, sessionMode: state.mode }))) return;
+      // Queue before the activation exists so the READY deadline starts at launch.
+      ticket = await gate.acquire(group);
+      if (!ticket.granted) return;
       activation = { group, runId, launchConfig, startedAt: now(), monotonicStartedAt: performance.now(), message: null,
         resident: false, continuation: true, slotTaken: true, slotPrior: slot.prior, launchStarted: false, launchSettled: false, launchError: null };
       state.activations.set(group, activation);
+      gate.attach(ticket, activation);
       slot = null; // The activation now owns release/convergence.
       context.releaseOpportunity(group); opportunity = false;
       if (!health.missing && !health.unreadable && restricted.has(health.health) && !hasRuntime(launchConfig.runtime)) {
@@ -280,6 +300,7 @@ export function createActivationManager(context) {
       if (activation && !activation.launchStarted && state.activations.get(group) === activation) {
         releaseSlot(activation); state.activations.delete(group); context.releaseOpportunity(group);
       }
+      settleTicket(ticket);
     }
   }
 
@@ -334,13 +355,14 @@ export function createActivationManager(context) {
     if (!activation) return;
     // Failed prelaunch cleanup retains ownership so a later round can retry it.
     if (!activation.launchStarted && !activation.launchSettled) {
-      releaseSlot(activation); state.activations.delete(group); return;
+      releaseSlot(activation); state.activations.delete(group); gate.pump(); return;
     }
     if (!activation.launchSettled) return;
     if (activation.launchError?.code === 'NAME_CONFLICT') {
       if (activation.message) deps.db.requeueConversation(activation.message.id);
       releaseSlot(activation);
       state.activations.delete(group);
+      gate.pump();
       if (activation.continuation) context.continuationRestarts.failed(group, activation.runId, { kind: 'launch_error', code: activation.launchError.code ?? 'unknown' });
       return;
     }
@@ -354,9 +376,14 @@ export function createActivationManager(context) {
       if (converging || afterLaunch) state.live.set(group, live);
       if (live?.present && live.runId === activation.runId && live.ready) {
         context.continuationRestarts.ready(group);
+        readyTimeouts.delete(group);
+        if (!activation.launchReady) { activation.launchReady = true; gate.pump(); }
         return;
       }
       if (!activation.launchError && now() < readyDeadline(activation)) return;
+      // Past the READY deadline this launch no longer holds a launch position,
+      // even if its stop cannot be confirmed below.
+      if (!activation.pastDeadline) { activation.pastDeadline = true; gate.pump(); }
       recordFailureTiming(activation);
       await deps.session.stop({
         tmuxName: context.tmuxName(group), expectedRunId: activation.runId,
@@ -383,6 +410,27 @@ export function createActivationManager(context) {
       session_group: group, runId: activation.runId, conversation_id: activation.message?.id ?? null,
       reason: activation.launchError?.code ?? 'ready_timeout',
     });
+    gate.pump();
+    if (!activation.launchError) recordReadyTimeout(group, activation, reason);
+  }
+
+  function recordReadyTimeout(group, activation, reason) {
+    const failures = (readyTimeouts.get(group) ?? 0) + 1;
+    readyTimeouts.set(group, failures);
+    // Once per streak: later failures in the same streak stay in the diagnostics.
+    if (failures !== options.launchFailureAlertThreshold) return;
+    // A group with a waiting message has already alerted the owner through the
+    // delivery backoff at its second failure; a second notice adds nothing.
+    const notifiedBy = context.deliveryBackoff.alerted(group) ? 'delivery_backoff' : null;
+    diagnostic('session_launch_failing_repeatedly', { session_group: group, runId: activation.runId,
+      failures, reason: 'ready_timeout', timeout_ms: readyDeadline(activation) - activation.startedAt,
+      owner_notified_by: notifiedBy ?? 'session_launch_failing_repeatedly' });
+    if (notifiedBy) return;
+    const logFailure = error => diagnostic('session_launch_alert_failed', { session_group: group, reason: error?.code ?? 'unknown' });
+    try {
+      Promise.resolve(deps.alert?.('session_launch_failing_repeatedly', { sessionGroup: group, runId: activation.runId,
+        failures, noticeCode: 'could_not_restart', reason })).catch(logFailure);
+    } catch (error) { logFailure(error); }
   }
   return { begin, beginContinuation, advance, requests, uncertain };
 }

@@ -60,8 +60,9 @@ export function createDispatcher(overrides = {}, options = {}) {
       if (record) return failureAlert({ ...record, reason });
     }).catch(log);
   };
+  const ownerAlerts = new Set(['continuation_start_failed', 'delivery_backoff', 'session_launch_failing_repeatedly']);
   const alert = (event, fields) => {
-    if (event !== 'continuation_start_failed' && event !== 'delivery_backoff') { log(`Router alert: ${event} ${JSON.stringify(fields)}`); return; }
+    if (!ownerAlerts.has(event)) { log(`Router alert: ${event} ${JSON.stringify(fields)}`); return; }
     // Notification I/O must neither join scheduler lanes nor delay Router stop.
     void (async () => {
       const { statusNotices, language } = readConfig();

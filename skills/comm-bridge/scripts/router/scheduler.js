@@ -5,9 +5,11 @@ import { createActivationManager } from './activation.js';
 import { createContinuationRestarts } from './continuation.js';
 import { createCapacityWaits } from './capacity-wait.js';
 import { createDeliveryBackoff } from './delivery-backoff.js';
+import { createLaunchGate } from './launch-gate.js';
 import { initializeRouter } from './startup.js';
 import { tmuxClientArgs, isTmuxDirectoryError } from '../tmux-client-args.js';
-import { CONTROL_CLEANUP_INTERVAL_MS, CONTROL_RETENTION_DAYS, READY_TIMEOUT_MS } from '../c4-config.js';
+import { CONTROL_CLEANUP_INTERVAL_MS, CONTROL_RETENTION_DAYS, READY_TIMEOUT_MS, LAUNCH_CONCURRENCY, LAUNCH_RETRY_JITTER,
+  LAUNCH_FAILURE_ALERT_THRESHOLD } from '../c4-config.js';
 
 /** Shared router entry for the production dispatcher and isolated tests.
  * All DB calls use the shared store. Terminal I/O lives in the supplied delivery
@@ -20,10 +22,14 @@ export function createRouter(dependencies, configuration = {}) {
   if (!dependencies.session || typeof dependencies.session !== 'object') throw new TypeError('Router dependency session is required');
   if (!dependencies.db) throw new TypeError('Router database is required');
   const options = { cleanupIntervalMs: CONTROL_CLEANUP_INTERVAL_MS, retentionDays: CONTROL_RETENTION_DAYS,
-    readyTimeoutMs: READY_TIMEOUT_MS, diagnosticsIntervalMs: 60000, mismatchIntervalMs: 60000, pollIntervalMs: 1000, ...configuration };
+    readyTimeoutMs: READY_TIMEOUT_MS, diagnosticsIntervalMs: 60000, mismatchIntervalMs: 60000, pollIntervalMs: 1000,
+    launchConcurrency: LAUNCH_CONCURRENCY, retryJitter: LAUNCH_RETRY_JITTER, launchFailureAlertThreshold: LAUNCH_FAILURE_ALERT_THRESHOLD, ...configuration };
   if (typeof options.poolSize !== 'function') throw new TypeError('poolSize must be a function');
-  for (const name of ['readyTimeoutMs','diagnosticsIntervalMs']) {
+  for (const name of ['readyTimeoutMs','diagnosticsIntervalMs','launchConcurrency','launchFailureAlertThreshold']) {
     if (!Number.isSafeInteger(options[name]) || options[name] <= 0) throw new TypeError(`${name} must be a positive integer`);
+  }
+  if (typeof options.retryJitter !== 'number' || !(options.retryJitter >= 0 && options.retryJitter < 1)) {
+    throw new TypeError('retryJitter must be a number in [0, 1)');
   }
   const deps = dependencies;
   const now = deps.now ?? Date.now;
@@ -59,6 +65,7 @@ export function createRouter(dependencies, configuration = {}) {
   const context = { deps, options, state, diagnostic, now, inFlightControls, tmuxName: group => tmuxNameForGroup(group ?? 'origin') };
   context.capacityWaits = createCapacityWaits({ ...context, track });
   context.deliveryBackoff = createDeliveryBackoff(context);
+  context.launchGate = createLaunchGate(context);
   context.continuationRestarts = createContinuationRestarts({ now, deps, diagnostic });
   context.refreshSlots = () => { state.slots = new Map(deps.db.listSlotOccupancy().map(row => [row.sessionGroup, row])); };
   context.availableCapacity = () => {
@@ -287,6 +294,7 @@ export function createRouter(dependencies, configuration = {}) {
       return;
     }
     context.deliveryBackoff.refreshHealth();
+    context.launchGate.pump();
     if (state.mode === 'multi') { context.refreshSlots(); adoptReadySlots(); }
     const pending = state.mode === 'multi' ? deps.db.listPendingSessionGroups() : [];
     const continuations = state.mode === 'multi' ? deps.db.listPendingContinuations() : [];
@@ -320,10 +328,20 @@ export function createRouter(dependencies, configuration = {}) {
     state.stopped = true; clearInterval(timer); timer = null;
     clearImmediate(wakeBatch); wakeGroups.clear();
     context.capacityWaits.stop();
+    context.launchGate.stop();
     for (const current of state.lanes.values()) current.stop();
     await Promise.allSettled([...tasks]);
   }
   return { initialize, start, tick, wake, stop, state, availableCapacity: context.availableCapacity,
     // Wait for the current round only; follow-up lanes may wait on external I/O.
-    async idle() { await Promise.allSettled([...tasks]); } };
+    // A lane parked behind the launch cap waits for another launch to settle.
+    async idle() {
+      let pending = [...tasks];
+      for (;;) {
+        const parked = new Set(context.launchGate.queuedGroups().map(group => state.lanes.get(group)?.working));
+        pending = pending.filter(task => tasks.has(task) && !parked.has(task));
+        if (!pending.length) return;
+        await Promise.race([Promise.allSettled(pending), context.launchGate.nextQueued()]);
+      }
+    } };
 }

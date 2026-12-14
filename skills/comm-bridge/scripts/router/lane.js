@@ -15,6 +15,7 @@ export function createLane(context, group) {
     if (!activation) return;
     if (activation.message) deps.db.requeueConversation(activation.message.id);
     state.activations.delete(group);
+    context.launchGate.pump();
     diagnostic(reason, { session_group: group, runId: activation.runId, conversation_id: activation.message?.id ?? null });
   }
   async function sendControl(row, live, startup = false) {
@@ -76,7 +77,7 @@ export function createLane(context, group) {
       if (activation.message && deps.canAttemptDelivery?.(activation.message, 'conversation') === false) return;
       try {
         if (activation.message) return await deliverConversation(activation.message, live);
-      } finally { state.activations.delete(group); }
+      } finally { state.activations.delete(group); context.launchGate.pump(); }
       return;
     }
     if (!context.deliveryBackoff.mayAttempt(group)) return;
