@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Idle TTL exemption for a started group.** `zylos group start --group <group> --ttl-exempt`
+  keeps the group's run from being reclaimed by idle TTL, for example to keep one call-handling
+  session warm. Memory-pressure reclaim, voluntary release and group deletion still apply, and the
+  mark ends with the run's slot. It is independent of `--evict-exempt`.
+  `zylos group ttl-exempt clear --group <group>` removes the mark while the session keeps running.
+  The C4 schema moves to version 8 (adds `ttl_exempt` to `slot_occupancy` and `run_endings`).
+
 ## [1.1.0] - 2026-12-14
 
 First stable 1.1.0 release. It contains everything from 1.1.0-beta.1 through 1.1.0-beta.6, plus
